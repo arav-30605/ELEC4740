@@ -1,0 +1,10 @@
+{
+    "extensions.ignoreRecommendations": true,
+    "C_Cpp.default.configurationProvider": "particle.particle-vscode-core",
+    "files.associations": {
+        "*.ino": "cpp"
+    },
+    "particle.firmwareVersion": "6.3.5",
+    "particle.targetPlatform": "p2",
+    "particle.targetDevice": "ControlNode_AG_SB"
+}

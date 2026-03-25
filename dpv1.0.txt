@@ -1,0 +1,300 @@
+/* 
+ * Project myProject
+ * Author: Aravind Gowrinathan
+ * Date: 25/02/2026
+ * For comprehensive documentation and examples, please visit:
+ * https://docs.particle.io/firmware/best-practices/firmware-template/
+ */
+
+#include "Particle.h"
+#include "dct.h"
+//SYSTEM_MODE(MANUAL);
+SYSTEM_THREAD(ENABLED);
+SYSTEM_MODE(MANUAL);
+
+// Debounce Button Parameters
+int debounceDelay = 750;
+unsigned long lastDebounceTime = 0; // Change to unsigned long
+
+// Interupt Pin
+const int Button_Interupt_PIN = D6;
+// Variable to store interrupt state
+volatile bool ButtonInteruptFlag = false;
+
+
+// LED1 Pins
+int LED_Pin1_R = D1; 
+int LED_Pin1_G = D2; 
+// LED2 Pins
+int LED_Pin2_R = D3; 
+int LED_Pin2_G = D4; 
+// Movement Detection Pin
+int MDR_Pin = D8;
+// Light Sensor on A0 (Voltage Divider with 10kΩ Resistor)
+const int OP = A1;
+// Potentiometer Pin and White LED Pin
+int Pot_Pin = A0; // Set to valid pin number
+int LEDWhite_Pin = A3; // Set to valid pin number
+
+
+bool RED1 = TRUE; // If TRUE flash RED1 if FALSE Green
+bool RED2 = TRUE; // If TRUE flash RED2 if FALSE Green
+
+// Moving Average Filter Settings
+const int NUM_SAMPLES = 10;
+float luxSamples[NUM_SAMPLES] = {0};
+float Lux = 0;
+int sampleIndex = 0;
+
+// States of Potential Variables
+bool Bluetooth = FALSE;
+bool CallRecieved = FALSE;
+
+// Movement Detection Variables
+volatile bool MovementDetectedFlag = false;
+unsigned long lastMovementTime = 0; // Change to unsigned long
+int NoMovementTime = 5000; // 5 seconds
+
+// Variable to toggle LED state
+int toggleLastState = LOW;
+
+// Moving Average Filter Settings 
+const int N = 10;                   // Number of samples for moving average
+float luxReadings[N];               // Circular buffer for LUX values
+int luxIndex = 0;                   // Index for the buffer
+bool bufferFilled = false;          // To check if buffer has wrapped
+
+
+
+
+
+// Forward Decleration of Functions
+void toggleLED1(bool R); 
+void toggleLED2(bool R); 
+float LUX_Value(float x);
+void LED1RedOn();
+void LED1GreenOn();
+void LED2RedOn();
+void LED2GreenOn();
+float getFilteredLux(float newLux);
+// Interrupt service routine (ISR)
+void MovementHandleInterupt();
+void ButtonHandleInterrupt();
+
+// Timer Parameters
+Timer BlinkTimerLED1(500, []() { toggleLED1(RED1); }); // Correctly pass the function
+Timer BlinkTimerLED2(500, []() { toggleLED2(RED2); }); // Correctly pass the function
+
+// Main Loop
+void setup() 
+{
+    Serial.begin(9600);                // initialize serial
+
+    pinMode(OP, INPUT);
+    
+    pinMode(Pot_Pin, INPUT); 
+
+    // Attach interrupt to the movement pin
+    pinMode(MDR_Pin, INPUT);
+  
+
+    pinMode(Button_Interupt_PIN, INPUT);
+    attachInterrupt(Button_Interupt_PIN, ButtonHandleInterrupt, RISING);
+
+    pinMode(LED_Pin1_R, OUTPUT);          // set arduino pin to output mode
+    pinMode(LED_Pin1_G, OUTPUT);          // set arduino pin to output mode
+
+    pinMode(LED_Pin2_R, OUTPUT);          // set arduino pin to output mode
+    pinMode(LED_Pin2_G, OUTPUT);          // set arduino pin to output mode
+
+    pinMode(LEDWhite_Pin, OUTPUT); // Set pin to output mode
+   
+
+  
+    Serial.println("STARTING...");
+}
+
+void loop() {
+
+    // Emergency Button, LED1, Loop Code
+    if(ButtonInteruptFlag == HIGH)
+    {
+        // Green OFF, RED = HIGH (RED ON)
+        Serial.println("Call Active");
+        RED1 = HIGH;
+        // Call Recieved or Not (SYN ACK TO CN)
+        if(CallRecieved == FALSE)
+        { 
+          if(BlinkTimerLED1.isActive() == FALSE)
+          {
+              BlinkTimerLED1.start();
+          } 
+          }
+        else
+        {
+            BlinkTimerLED1.stop();
+            LED1RedOn(); 
+        }
+    }
+    else  // LOW Normal
+    {
+        // Red OFF, RED = FALSE (Green ON)
+        RED1 = FALSE;
+        if(Bluetooth == FALSE)
+        {
+            if(BlinkTimerLED1.isActive() == FALSE)
+            {
+                BlinkTimerLED1.start();
+            }
+        }
+        else
+        {
+            BlinkTimerLED1.stop();
+            LED1GreenOn();      
+        }
+    }
+
+    // Movement Detection Loop Code
+    int MovemDetected = digitalRead(MDR_Pin);
+    Serial.println(MovemDetected);
+    if(MovemDetected == HIGH)
+    {
+      // Use unsigned long for millis()
+     lastMovementTime = millis();
+     
+     if(BlinkTimerLED2.isActive() == FALSE)
+     {
+       BlinkTimerLED2.start(); 
+     }
+     if(Lux <= 137)   // analog.read(LDR_Pin) < 500
+     { 
+        RED2 = TRUE;
+     }
+     else 
+     {
+        RED2 = FALSE;
+     }
+   }
+   else if((millis() - lastMovementTime) > 5000)
+   {
+     digitalWrite(LED_Pin2_R, HIGH);
+     digitalWrite(LED_Pin2_G, HIGH);
+     BlinkTimerLED2.stop();
+   }
+
+    // Output Value of LDR through OP Amp
+    float OP_Value = analogRead(OP);
+    float LUX = LUX_Value(OP_Value);
+    Serial.print(" | LUX Value: ");
+    Serial.println(LUX);
+
+    float filteredLux = getFilteredLux(LUX);
+    Serial.print(" | Filtered LUX Value: ");
+    Serial.println(filteredLux);
+
+  
+
+    // White LED Brightness Control
+    int pwmValue = analogRead(Pot_Pin); // Read potentiometer value
+    pwmValue = map(pwmValue, 0, 4095, 0, 255); // Map the potentiometer value to a range of 0-255 for PWM
+    analogWrite(LEDWhite_Pin, pwmValue); // Set the brightness of the LED using PWM
+  
+}
+
+// Functions  ---------------------------------------------------
+
+float LUX_Value(float x) 
+{
+    float a = 161900.0;
+    float b = 0.0005144;
+    float c = -161900.0;
+    float d =  0.0005143;
+    Lux = a*exp(b*x) + c*exp(d*x);
+    return Lux;
+}
+
+// Function to toggle LED1 state
+void toggleLED1(bool RED) 
+{
+  
+  // Determines which Colour LED to toggle
+  if(RED == TRUE)  
+  {
+    digitalWrite(LED_Pin1_G, HIGH);
+    digitalWrite(LED_Pin1_R, !digitalRead(LED_Pin1_R)); // Toggle the state of LED_Pin1_R
+  }
+  else
+  {
+    digitalWrite(LED_Pin1_R, HIGH);
+    digitalWrite(LED_Pin1_G, !digitalRead(LED_Pin1_G)); // Toggle the state of LED_Pin1_G
+  }
+}
+
+// Function to toggle LED2 state
+void toggleLED2(bool RED) 
+{
+  // Toggle LED state
+  if(RED == TRUE)
+  {
+    
+    digitalWrite(LED_Pin2_G, HIGH);
+    digitalWrite(LED_Pin2_R, !digitalRead(LED_Pin2_R)); // Toggle the state of LED_Pin2_R
+  }
+  else
+  {
+    digitalWrite(LED_Pin2_R, HIGH);
+    digitalWrite(LED_Pin2_G, !digitalRead(LED_Pin2_G)); // Toggle the state of LED_Pin2_G
+  }
+  
+}
+
+// Functions to Set One LED1 Colour On and the other Off
+void LED1RedOn()
+{
+  digitalWrite(LED_Pin1_R, LOW);
+  digitalWrite(LED_Pin1_G, HIGH);
+}
+void LED1GreenOn()
+{
+  digitalWrite(LED_Pin1_R, HIGH);
+  digitalWrite(LED_Pin1_G, LOW);
+}
+
+// Functions to Set One LED2 Colour On and the other Off
+void LED2RedOn()
+{
+  digitalWrite(LED_Pin2_R, LOW);
+  digitalWrite(LED_Pin2_G, HIGH);
+}
+void LED2GreenOn()
+{
+  digitalWrite(LED_Pin2_R, HIGH);
+  digitalWrite(LED_Pin2_G, LOW);
+}
+
+// ISR Function to handle Interrupt
+void ButtonHandleInterrupt() 
+{
+    if((millis() - debounceDelay) > lastDebounceTime)
+    {
+        ButtonInteruptFlag = !ButtonInteruptFlag;
+    }
+    lastDebounceTime = millis(); 
+}
+
+float getFilteredLux(float newLux) {
+  luxReadings[luxIndex] = newLux;     // Store new reading
+  luxIndex = (luxIndex + 1) % N;      // Move to next index
+
+  // Compute average
+  float sum = 0;
+  int count = bufferFilled ? N : luxIndex;
+  for (int i = 0; i < count; i++) {
+      sum += luxReadings[i];
+  }
+
+  if (luxIndex == 0) bufferFilled = true;
+
+  return sum / count;
+}
+

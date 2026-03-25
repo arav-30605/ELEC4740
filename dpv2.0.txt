@@ -1,0 +1,259 @@
+#include "Particle.h"
+#include "dct.h"
+
+SYSTEM_THREAD(ENABLED);
+SYSTEM_MODE(MANUAL);
+
+// -------------------- Pins (from my code) --------------------
+const int Button_Interupt_PIN = D6;
+
+// LED1 Pins (comms LED)
+int LED_Pin1_R = D1;
+int LED_Pin1_G = D2;
+
+// LED2 Pins (help/motion LED)
+int LED_Pin2_R = D3;
+int LED_Pin2_G = D4;
+
+// Movement Detection Pin
+int MDR_Pin = D8;
+
+// Light Sensor OP‑amp output
+const int OP = A1;
+
+// Potentiometer & White LED
+int Pot_Pin = A0;
+int LEDWhite_Pin = A3;
+
+// -------------------- States / Flags --------------------
+// Button debounce
+int debounceDelay = 750;
+unsigned long lastDebounceTime = 0;
+volatile bool ButtonInteruptFlag = false;
+
+// Help state: false = normal, true = help active
+bool helpActive = false;
+
+// Simulated Bluetooth connection state
+bool Bluetooth = false;      // false = not connected, true = connected
+
+// Movement detection (we only need raw reads now)
+unsigned long lastMovementTime = 0;
+int NoMovementTime = 5000;   // 5 s
+
+// Lux / LDR variables (your code)
+const int N = 10;
+float luxReadings[N];
+int luxIndex = 0;
+bool bufferFilled = false;
+float Lux = 0;
+
+// For slower serial printing
+unsigned long lastPrintTime = 0;
+const unsigned long printInterval = 250; // ms
+
+// -------------------- LED1 behaviour --------------------
+// LED1 should blink green when NOT connected to BT,
+// and be solid green when connected.
+Timer BlinkTimerLED1(500, []() {
+    if (!Bluetooth) {
+        // active‑LOW LEDs: LOW = on, HIGH = off
+        digitalWrite(LED_Pin1_R, HIGH);                     // red off
+        digitalWrite(LED_Pin1_G, !digitalRead(LED_Pin1_G)); // toggle green
+    }
+});
+
+// -------------------- LED2 behaviour --------------------
+// Requirement:
+//  - Solid green when helpActive == false
+//  - Solid red when helpActive == true
+//  - On any PIR motion, blink exactly 5 times
+//      * green if helpActive == false
+//      * red if helpActive == true
+//    then return to solid state
+
+int led2BlinkCount = 0;
+bool led2BlinkColourRed = false;   // true = red, false = green
+
+Timer BlinkTimerLED2(250, []() {
+    // 2 toggles = 1 blink; 10 toggles = 5 blinks
+    static bool ledOn = false;
+
+    if (led2BlinkCount >= 10) {
+        BlinkTimerLED2.stop();
+        led2BlinkCount = 0;
+        ledOn = false;
+
+        // Restore solid state
+        if (helpActive) {
+            // solid red
+            digitalWrite(LED_Pin2_R, LOW);
+            digitalWrite(LED_Pin2_G, HIGH);
+        } else {
+            // solid green
+            digitalWrite(LED_Pin2_R, HIGH);
+            digitalWrite(LED_Pin2_G, LOW);
+        }
+        return;
+    }
+
+    if (ledOn) {
+        // turn LED2 off
+        digitalWrite(LED_Pin2_R, HIGH);
+        digitalWrite(LED_Pin2_G, HIGH);
+        ledOn = false;
+    } else {
+        if (led2BlinkColourRed) {
+            digitalWrite(LED_Pin2_G, HIGH);
+            digitalWrite(LED_Pin2_R, LOW);   // red on
+        } else {
+            digitalWrite(LED_Pin2_R, HIGH);
+            digitalWrite(LED_Pin2_G, LOW);   // green on
+        }
+        ledOn = true;
+    }
+
+    led2BlinkCount++;
+});
+
+// -------------------- LDR functions (your code) --------------------
+float LUX_Value(float x) {
+    float a = 161900.0;
+    float b = 0.0005144;
+    float c = -161900.0;
+    float d = 0.0005143;
+    Lux = a * exp(b * x) + c * exp(d * x);
+    return Lux;
+}
+
+float getFilteredLux(float newLux) {
+    luxReadings[luxIndex] = newLux;
+    luxIndex = (luxIndex + 1) % N;
+
+    float sum = 0;
+    int count = bufferFilled ? N : luxIndex;
+    for (int i = 0; i < count; i++) {
+        sum += luxReadings[i];
+    }
+    if (luxIndex == 0) bufferFilled = true;
+    return sum / count;
+}
+
+// -------------------- ISR --------------------
+void ButtonHandleInterrupt() {
+    unsigned long now = millis();
+    if (now - lastDebounceTime > debounceDelay) {
+        // Edge: just record that a press happened;
+        // handle the toggle in loop()
+        ButtonInteruptFlag = true;
+        lastDebounceTime = now;
+    }
+}
+
+// =================================================
+// setup
+// =================================================
+void setup() {
+    Serial.begin(9600);
+
+    pinMode(OP, INPUT);
+    pinMode(Pot_Pin, INPUT);
+
+    pinMode(MDR_Pin, INPUT);
+
+    pinMode(Button_Interupt_PIN, INPUT);
+    attachInterrupt(Button_Interupt_PIN, ButtonHandleInterrupt, RISING);
+
+    pinMode(LED_Pin1_R, OUTPUT);
+    pinMode(LED_Pin1_G, OUTPUT);
+    pinMode(LED_Pin2_R, OUTPUT);
+    pinMode(LED_Pin2_G, OUTPUT);
+    pinMode(LEDWhite_Pin, OUTPUT);
+
+    // All LEDs off (active‑LOW)
+    digitalWrite(LED_Pin1_R, HIGH);
+    digitalWrite(LED_Pin1_G, HIGH);
+    digitalWrite(LED_Pin2_R, HIGH);
+    digitalWrite(LED_Pin2_G, HIGH);
+
+    // Start LED1 blinking (node not connected to BT yet)
+    BlinkTimerLED1.start();
+
+    Serial.println("STARTING...");
+}
+
+// =================================================
+// loop
+// =================================================
+void loop() {
+    // --------- Handle button: toggle helpActive ----------
+    if (ButtonInteruptFlag) {
+        ButtonInteruptFlag = false;
+        helpActive = !helpActive;
+        Serial.println(helpActive ? "Help ON" : "Help OFF");
+
+        // Update LED2 solid colour if not currently blinking
+        if (!BlinkTimerLED2.isActive()) {
+            if (helpActive) {
+                // solid red
+                digitalWrite(LED_Pin2_R, LOW);
+                digitalWrite(LED_Pin2_G, HIGH);
+            } else {
+                // solid green
+                digitalWrite(LED_Pin2_R, HIGH);
+                digitalWrite(LED_Pin2_G, LOW);
+            }
+        }
+    }
+
+    // --------- LED1: Bluetooth state ----------
+    // TODO: set Bluetooth = true when real BLE connection established
+    if (Bluetooth) {
+        // solid green
+        if (BlinkTimerLED1.isActive()) BlinkTimerLED1.stop();
+        digitalWrite(LED_Pin1_R, HIGH);
+        digitalWrite(LED_Pin1_G, LOW);
+    } else {
+        // blinking green
+        if (!BlinkTimerLED1.isActive()) BlinkTimerLED1.start();
+    }
+
+    // --------- PIR / Motion ----------
+    int MovemDetected = digitalRead(MDR_Pin);
+
+    if (MovemDetected == HIGH) {
+        lastMovementTime = millis();
+
+        // Start a 5‑blink burst only if not already blinking
+        if (!BlinkTimerLED2.isActive()) {
+            led2BlinkColourRed = helpActive;  // red if help on, green if off
+            led2BlinkCount = 0;
+            BlinkTimerLED2.start();
+        }
+    }
+
+    // --------- LDR reading / Lux calculation (your code) ----------
+    float OP_Value = analogRead(OP);
+    float LUX = LUX_Value(OP_Value);
+    float filteredLux = getFilteredLux(LUX);
+
+    // --------- Pot → White LED PWM (your code) ----------
+    int pwmValue = analogRead(Pot_Pin);
+    pwmValue = map(pwmValue, 0, 4095, 0, 255);
+    analogWrite(LEDWhite_Pin, pwmValue);
+
+    // --------- Slow Serial printing ----------
+    unsigned long now = millis();
+    if (now - lastPrintTime >= printInterval) {
+        lastPrintTime = now;
+
+        Serial.print("PIR: ");
+        Serial.print(MovemDetected);
+        Serial.print(" | LUX Value: ");
+        Serial.print(LUX);
+        Serial.print(" | Filtered LUX Value: ");
+        Serial.println(filteredLux);
+    }
+
+    delay(10);
+}
